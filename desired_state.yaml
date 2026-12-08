@@ -1,0 +1,18 @@
+npm_xyz: "106"
+syslog_server: "192.168.1.1"
+
+guardian:
+  poll_interval: 15
+  max_heal_attempts: 3
+
+router_policy:
+  loopback:
+    name: Loopback106
+    ip: 10.106.106.1
+    mask: 255.255.255.255
+    description: PROTECTED_BY_GUARDIAN_106
+
+switch_policy:
+  critical_vlan:
+    id: 606
+    name: GUARDIAN_106
