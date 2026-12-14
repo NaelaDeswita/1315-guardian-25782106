@@ -2,6 +2,7 @@ import csv
 import os
 import re
 import time
+import subprocess
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 import yaml
@@ -11,6 +12,9 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 INVENTORY_FILE = os.path.join(BASE_DIR, "inventory.yaml")
 POLICY_FILE = os.path.join(BASE_DIR, "desired_state.yaml")
 CSV_FILE = os.path.join(BASE_DIR, "monitoring_log_106.csv")
+PLAYBOOK = "deploy_golden.yaml"
+REPORT_FILE = os.path.join(BASE_DIR, "incident_report_106.md")
+ANSIBLE_TIMEOUT = 300
 
 CSV_FIELDS = [
     "timestamp",
@@ -309,44 +313,136 @@ def write_csv(rows):
             writer.writeheader()
         writer.writerows(rows)
 
+
+def run_ansible(hosts):
+    if not hosts:
+        return 1, "No hosts specified"
+
+    command = [
+        "ansible-playbook",
+        "-i", INVENTORY_FILE,
+        PLAYBOOK,
+        "--limit", ",".join(hosts)
+    ]
+
+    try:
+        result = subprocess.run(
+            command,
+            cwd=BASE_DIR,
+            capture_output=True,
+            text=True,
+            timeout=ANSIBLE_TIMEOUT
+        )
+
+        output = result.stdout + result.stderr
+
+        if "PLAY RECAP" in output:
+            recap = "PLAY RECAP" + output.split("PLAY RECAP", 1)[1]
+        else:
+            recap = output.strip()
+
+        return result.returncode, recap.strip()
+
+    except subprocess.TimeoutExpired:
+        return 124, "Ansible timed out"
+
+    except OSError as error:
+        return 127, str(error)
+
+
+def write_report(lines):
+    with open(REPORT_FILE, "a", encoding="utf-8") as file:
+        file.write("\n".join(lines) + "\n")
+
+
+def format_incident_time(value):
+    return datetime.fromtimestamp(value).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def main():
     inventory = load_yaml(INVENTORY_FILE)
     policy = load_yaml(POLICY_FILE)
     devices = get_devices(inventory)
+
     if len(devices) != 7:
         raise ValueError(
             f"Jumlah perangkat harus 7, "
             f"tetapi ditemukan {len(devices)}."
         )
+
     if not policy.get("npm_xyz") or not policy.get("syslog_server"):
         raise ValueError(
-            "npm_xyz atau syslog_server belum diatur "
+            "nilai npm_xyz atau syslog_server belum diisi "
             "di desired_state.yaml."
         )
-    poll_interval = int(
-        policy.get("guardian", {}).get("poll_interval", 15)
-    )
+
+    guardian_config = policy.get("guardian", {})
+    poll_interval = int(guardian_config.get("poll_interval", 15))
+    max_heal_attempts = int(guardian_config.get("max_heal_attempts", 3))
+
     if poll_interval <= 0:
         raise ValueError("poll_interval harus lebih dari 0.")
+
+    if max_heal_attempts != 3:
+        raise ValueError("max_heal_attempts harus bernilai 3.")
+
     device_names = ", ".join(
         device["name"] for device in devices
     )
+
     print(
         f"[GUARDIAN-106] monitoring {device_names} "
         f"every {poll_interval}s"
     )
-    print("Mode: WATCH ONLY | CSV action: NONE")
+
     cycle = 0
+    incident = None
+    incident_number = 0
+
+    if os.path.isfile(REPORT_FILE):
+        with open(REPORT_FILE, "r", encoding="utf-8") as file:
+            previous_report = file.read()
+
+        previous_numbers = re.findall(
+            r"(?m)^## Incident #(\d+)",
+            previous_report
+        )
+
+        if previous_numbers:
+            incident_number = max(map(int, previous_numbers))
+
     try:
         while True:
             cycle += 1
             cycle_start = time.time()
+
             timestamp = datetime.now().strftime(
                 "%Y-%m-%d %H:%M:%S"
             )
+
             print(f"\n[{timestamp}] === cycle {cycle} ===")
+
+            poll_start = time.time()
             rows = poll_all(devices, policy, cycle)
-            write_csv(rows)
+            poll_elapsed = time.time() - poll_start
+
+            drift_rows = [
+                row for row in rows
+                if row["status"] == "DRIFT"
+            ]
+
+            unreachable_devices = {
+                row["device"]
+                for row in rows
+                if row["status"] == "UNREACHABLE"
+            }
+
+            compliant_keys = {
+                (row["device"], row["code"])
+                for row in rows
+                if row["status"] == "COMPLIANT"
+            }
+
             for row in rows:
                 if row["status"] == "COMPLIANT":
                     label = "OK"
@@ -354,23 +450,163 @@ def main():
                     label = "DRIFT"
                 else:
                     label = "UNREACHABLE"
+
                 print(
                     f"[{label}] {row['device']} "
                     f"{row['code']} {row['item']}: "
-                    f"{row['actual']}"
+                    f"expected {row['expected']}, "
+                    f"actual {row['actual']}"
                 )
+
+            if drift_rows and incident is None:
+                incident_number += 1
+
+                incident = {
+                    "number": incident_number,
+                    "start_time": time.time(),
+                    "start_text": timestamp,
+                    "attempts": 0,
+                    "escalated": False,
+                    "reported_escalation": False,
+                    "drift_keys": set(),
+                }
+
+                write_report([
+                    f"## Incident #{incident_number} - detected {timestamp}",
+                    "",
+                    "| Device | Code | Item | Expected | Actual |",
+                    "|---|---|---|---|---|",
+                ])
+
+                for row in drift_rows:
+                    write_report([
+                        f"| {row['device']} | {row['code']} | "
+                        f"{row['item']} | {row['expected']} | "
+                        f"{row['actual']} |"
+                    ])
+
+            if incident is not None:
+                for row in drift_rows:
+                    incident["drift_keys"].add(
+                        (row["device"], row["code"])
+                    )
+
+                if drift_rows:
+                    eligible_hosts = sorted({
+                        row["device"]
+                        for row in drift_rows
+                        if row["device"] not in unreachable_devices
+                    })
+
+                    for row in drift_rows:
+                        if row["device"] in eligible_hosts:
+                            row["action"] = "TRIGGER_ANSIBLE"
+
+                    if eligible_hosts:
+                        if incident["attempts"] < max_heal_attempts:
+                            incident["attempts"] += 1
+                            attempt = incident["attempts"]
+
+                            print(
+                                f"[AUTO-HEAL] attempt {attempt}/"
+                                f"{max_heal_attempts}: {PLAYBOOK}"
+                            )
+                            print(
+                                f"--limit {','.join(eligible_hosts)}"
+                            )
+
+                            exit_code, recap = run_ansible(eligible_hosts)
+
+                            print(recap)
+                            print(f"Ansible exit code: {exit_code}")
+
+                            write_report([
+                                "",
+                                f"### Remediation attempt {attempt}",
+                                "",
+                                f"- Time: {timestamp}",
+                                f"- Playbook: `{PLAYBOOK}`",
+                                f"- Limit: `{','.join(eligible_hosts)}`",
+                                f"- Exit code: `{exit_code}`",
+                                "",
+                                "```text",
+                                recap,
+                                "```",
+                            ])
+
+                        elif not incident["escalated"]:
+                            incident["escalated"] = True
+
+
+                    if incident["escalated"]:
+                        for row in drift_rows:
+                            if row["device"] not in unreachable_devices:
+                                row["action"] = "ESCALATE_HUMAN"
+
+                        print(
+                            "[ESCALATE] auto-heal limit reached, "
+                            "waiting for a human"
+                        )
+
+                        if not incident["reported_escalation"]:
+                            write_report([
+                                "",
+                                f"### Escalation ({timestamp})",
+                                "",
+                                "Still drifting after 3 remediation attempts.",
+                                "",
+                                "Human intervention is required.",
+                            ])
+                            incident["reported_escalation"] = True
+
+                elif not unreachable_devices:
+                    recovered_keys = (
+                        incident["drift_keys"] & compliant_keys
+                    )
+
+                    for row in rows:
+                        if (
+                            row["status"] == "COMPLIANT"
+                            and (row["device"], row["code"]) in recovered_keys
+                        ):
+                            row["action"] = "VERIFIED_RECOVERED"
+
+                    recovery_seconds = int(
+                        time.time() - incident["start_time"]
+                    )
+
+                    print(
+                        f"[RECOVERED] incident #{incident['number']} "
+                        f"closed, time to recover {recovery_seconds}s"
+                    )
+
+                    write_report([
+                        "",
+                        f"### Verified recovered ({timestamp})",
+                        "",
+                        f"Time to recover: {recovery_seconds} s "
+                        f"after {incident['attempts']} attempt(s).",
+                        "",
+                    ])
+
+                    incident = None
+
+            write_csv(rows)
             elapsed = time.time() - cycle_start
             print(
                 f"polled {len(devices)} devices "
-                f"in {elapsed:.1f}s"
+                f"in {poll_elapsed:.1f}s"
             )
             print(f"CSV rows written: {len(rows)}")
+
             time.sleep(max(0, poll_interval - elapsed))
+
     except KeyboardInterrupt:
         print(
             "\n[GUARDIAN-106] monitoring stopped "
             "by user (Ctrl+C)."
         )
+
 
 if __name__ == "__main__":
     main()

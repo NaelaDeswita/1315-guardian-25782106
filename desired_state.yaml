@@ -1,5 +1,5 @@
 npm_xyz: "106"
-syslog_server: "10.0.137.175"
+syslog_server: "10.0.137.102"
 
 guardian:
   poll_interval: 15
